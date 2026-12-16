@@ -49,15 +49,19 @@ def build_report(patient_ref: str, inputs: dict, assessment: dict,
     styles = _styles()
     story = []
 
-    story.append(Paragraph("Breast Cancer Risk Assessment Report", styles["TitleCustom"]))
-    story.append(Paragraph(config.APP_TITLE + " — Research Prototype", styles["BodyCustom"]))
+    story.append(Paragraph(config.APP_TITLE, styles["TitleCustom"]))
+    story.append(Paragraph("Patient Risk Assessment Report — Research "
+                           "Prototype", styles["BodyCustom"]))
     story.append(Spacer(1, 0.4 * cm))
 
     meta = [
         ["Patient Reference ID", patient_ref],
         ["Date of Assessment", datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
         ["Dataset", config.DATASET_NAME],
-        ["Model", "Soft-Voting Ensemble (RF + XGBoost + Gradient Boosting)"],
+        ["Model", "Weighted soft-voting ensemble (RF + XGBoost + GB) "
+                 "+ LR/SVM/MLP baselines"],
+        ["Scope", "Classifies this existing sample only — does not predict "
+                  "future cancer"],
     ]
     t = Table(meta, colWidths=[5 * cm, 11 * cm])
     t.setStyle(TableStyle([

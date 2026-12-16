@@ -1,0 +1,30 @@
+{
+  "rf": {
+    "threshold": 0.43999999999999995,
+    "oof_threshold": 0.43999999999999995
+  },
+  "xgb": {
+    "threshold": 0.48499999999999993,
+    "oof_threshold": 0.48499999999999993
+  },
+  "gb": {
+    "threshold": 0.59,
+    "oof_threshold": 0.59
+  },
+  "lr": {
+    "threshold": 0.33499999999999996,
+    "oof_threshold": 0.33499999999999996
+  },
+  "svc": {
+    "threshold": 0.7649999999999999,
+    "oof_threshold": 0.7649999999999999
+  },
+  "mlp": {
+    "threshold": 0.37999999999999995,
+    "oof_threshold": 0.37999999999999995
+  },
+  "ensemble": {
+    "threshold": 0.33999999999999997,
+    "oof_threshold": 0.33999999999999997
+  }
+}

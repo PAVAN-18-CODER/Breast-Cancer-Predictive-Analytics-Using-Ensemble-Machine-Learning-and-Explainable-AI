@@ -1,10 +1,9 @@
-"""Streamlit frontend for the Breast Cancer XAI-CDSS project.
+"""Streamlit frontend for the Breast Cancer Predictive Analytics project.
 
 Run:  streamlit run app.py
 """
 from __future__ import annotations
 
-import io
 import json
 import sys
 from pathlib import Path
@@ -20,10 +19,12 @@ import pandas as pd
 import streamlit as st
 
 import config
+from src import ensemble as ens
 from src import evaluation as ev
 from src import explainability as xa
 from src import report_generation as rg
 from src import risk_assessment as ra
+from src.train_models import malignant_proba
 
 st.set_page_config(
     page_title=config.APP_TITLE,
@@ -34,55 +35,89 @@ st.set_page_config(
 
 # ------------------------------ shared resources ----------------------------
 
-@st.cache_resource
-def load_bundle():
-    return joblib.load(config.PREPROCESSOR_PATH)
+def _require_models() -> bool:
+    """Check that trained artefacts exist; show a clear error if not."""
+    missing = [p for p in [config.ENSEMBLE_MODEL_PATH, config.METRICS_PATH,
+                           config.SPLIT_PATH, config.PREPROCESSOR_PATH]
+               if not p.exists()]
+    if missing:
+        st.error(
+            "Trained model artefacts are missing:\n\n"
+            + "\n".join(f"- `{p}`" for p in missing)
+            + "\n\nRun `python train.py` from the project root first."
+        )
+        return False
+    return True
+
 
 @st.cache_resource
 def load_split():
-    return joblib.load(config.TRAIN_TEST_SPLIT_PATH)
+    return joblib.load(config.SPLIT_PATH)
+
 
 @st.cache_resource
-def load_ensemble():
-    return joblib.load(config.ENSEMBLE_MODEL_PATH)
+def load_model(key: str):
+    try:
+        return ens.load_model(key)
+    except FileNotFoundError as e:
+        st.error(str(e))
+        st.stop()
+
 
 @st.cache_resource
 def load_feature_meta():
     return json.loads(config.FEATURE_NAMES_PATH.read_text())
 
 
-def raw_to_preprocessed(bundle, raw_df: pd.DataFrame) -> pd.DataFrame:
-    from src.data_preprocessing import transform_preprocessor
-    return transform_preprocessor(bundle, raw_df)
+@st.cache_data
+def get_raw_sample(idx: int) -> pd.DataFrame:
+    """Raw feature vector for test sample `idx` (split stores raw features)."""
+    X_test, _ = load_split()["test"]
+    return X_test.iloc[[idx]].reset_index(drop=True)
 
 
 def sample_picker(key: str = "sample_idx") -> int:
     """Let the user pick a test-set sample for explanation pages."""
     X_test, y_test = load_split()["test"]
     labels = ["Malignant" if v == 0 else "Benign" for v in y_test]
-    idx = st.selectbox(
+    return st.selectbox(
         "Select a test sample",
         range(len(X_test)),
         format_func=lambda i: f"#{i} — actual: {labels[i]}",
         key=key,
     )
-    return idx
+
+
+def safe_predict(model_key: str, X_raw: pd.DataFrame):
+    """Return (malignant_prob, predicted_label) with error handling."""
+    try:
+        model = load_model(model_key)
+        prob = float(malignant_proba(model, X_raw)[0])
+        thr = ens.ensemble_threshold() if model_key == "ensemble" \
+            else ens.model_threshold(model_key)
+        pred = 0 if prob >= thr else 1
+        return prob, pred, thr
+    except Exception as e:
+        st.error(f"Prediction failed: {e}")
+        st.stop()
 
 
 # ============================== PAGE: HOME ==================================
 
 def page_home():
-    st.title("🩺 Breast Cancer Risk Assessment — XAI Dashboard")
+    st.title(f"🩺 {config.APP_TITLE}")
     st.caption(config.APP_TAGLINE)
     st.info(config.DISCLAIMER, icon="⚠️")
 
+    if not _require_models():
+        return
     cols = st.columns(4)
-    metrics = ev.load_all_metrics()
-    ens = metrics.get("ensemble", {})
+    data = ev.load_all_metrics()
+    ens_m = data["models"].get("ensemble", {}).get("test", {})
     cards = [
-        ("Ensemble Accuracy", f"{ens.get('accuracy', 0):.3f}"),
-        ("Ensemble AUC", f"{ens.get('auc', 0):.3f}"),
-        ("Ensemble F1 (Malignant)", f"{ens.get('f1_malignant', 0):.3f}"),
+        ("Ensemble Accuracy", f"{ens_m.get('accuracy', 0):.3f}"),
+        ("Ensemble AUC", f"{ens_m.get('auc', 0):.3f}"),
+        ("Ensemble F1 (Malignant)", f"{ens_m.get('f1_malignant', 0):.3f}"),
         ("Dataset", "569 samples"),
     ]
     for c, (label, val) in zip(cols, cards):
@@ -94,16 +129,16 @@ def page_home():
         "ensemble prediction with risk category.\n"
         "- **SHAP / LIME Explainability** — understand which features drive "
         "each prediction.\n"
-        "- **Model Comparison & Performance** — compare RF, XGBoost, "
-        "Gradient Boosting and the soft-voting ensemble.\n"
+        "- **Model Comparison & Performance** — compare all models and the "
+        "weighted soft-voting ensemble.\n"
         "- **Patient Risk Report** — download a PDF report."
     )
 
     st.subheader("System pipeline")
     st.code(
-        "Raw measurements → StandardScaler → SelectKBest(20) → "
-        "RF / XGBoost / GB → Soft-Voting Ensemble → Risk Category → "
-        "SHAP + LIME explanation → PDF report",
+        "Raw measurements → Pipeline(StandardScaler → SelectKBest → clf) → "
+        "RF / XGB / GB (+ LR, SVM, MLP baselines) → Weighted Soft-Voting "
+        "Ensemble → Tuned threshold → Risk category → SHAP + LIME → PDF report",
         language="text",
     )
 
@@ -116,11 +151,13 @@ def page_overview():
 
     st.header("Problem Statement")
     st.write(
-        "Breast cancer is among the most prevalent cancers worldwide. Early "
-        "risk stratification can support clinical workflows, but black-box ML "
-        "models are hard to trust in healthcare. This project builds an "
-        "explainable AI clinical decision-support prototype that combines an "
-        "ensemble of tree-based classifiers with SHAP and LIME explanations."
+        "This project builds an explainable-AI clinical decision-support "
+        "prototype that CLASSIFIES EXISTING samples as malignant or benign "
+        "from standardised cell-nucleus measurements. It combines a weighted "
+        "soft-voting ensemble (Random Forest, XGBoost, Gradient Boosting) "
+        "with logistic-regression, SVM and MLP baselines, explains predictions "
+        "with SHAP and LIME, and produces downloadable risk reports. It does "
+        "NOT predict future cancer."
     )
 
     st.header("Dataset")
@@ -132,32 +169,32 @@ def page_overview():
 
     st.header("Methodology")
     st.markdown(
-        "1. Load & clean data (missing values, duplicates).\n"
-        "2. Encode target (malignant=0, benign=1).\n"
-        "3. Stratified train/test split (80/20).\n"
-        "4. StandardScaler + SelectKBest (ANOVA F, k=20) fit on train only.\n"
-        "5. Train Random Forest, XGBoost, Gradient Boosting.\n"
-        "6. Soft-voting ensemble (average predicted probabilities).\n"
-        "7. Evaluate: accuracy, precision, recall, F1, confusion matrix, ROC/AUC.\n"
-        "8. Explain with SHAP (global + local) and LIME (local).\n"
-        "9. Stratify risk with configurable thresholds; generate PDF reports."
+        "1. Load & clean data; encode target (malignant=0, benign=1).\n"
+        "2. Stratified 80/20 train/test split (original indices preserved).\n"
+        "3. Every model is a `Pipeline`: StandardScaler → SelectKBest(20) → "
+        "classifier — preprocessing refit inside each CV fold (no leakage).\n"
+        "4. Hyperparameters tuned with RandomizedSearchCV on train only.\n"
+        "5. Stratified 5-fold CV on train → out-of-fold probabilities.\n"
+        "6. Decision threshold tuned on OOF predictions (never on test).\n"
+        "7. Weighted soft-voting ensemble; weights = member OOF AUC (train).\n"
+        "8. Test set evaluated once; calibration curve + Brier score reported.\n"
+        "9. SHAP (RF member, labelled) + LIME (full ensemble) explanations.\n"
+        "10. Configurable demo risk bands + PDF reports."
     )
 
     st.header("Feature groups")
     groups = {}
     for f in meta["all_features"]:
-        key = f.split(" ")[0]
-        groups.setdefault(key, []).append(f)
+        groups.setdefault(f.split(" ")[0], []).append(f)
     for g, feats in groups.items():
         st.markdown(f"**{g.capitalize()}** ({len(feats)}): " + ", ".join(feats))
 
 
 # ========================= PAGE: RISK ASSESSMENT ============================
 
-def _input_form(bundle):
+def _input_form():
     """Render validated numeric inputs for every raw feature."""
     meta = load_feature_meta()
-    # Use dataset CSV for realistic min/max/default ranges (raw feature space).
     raw = pd.read_csv(config.DATASET_PATH)
     raw = raw.drop(columns=[config.TARGET_COLUMN])
     inputs = {}
@@ -175,11 +212,14 @@ def _input_form(bundle):
 
 
 def page_risk():
-    st.title("Breast Cancer Risk Assessment")
-    st.caption("Enter the 30 cell-nucleus measurements (mean / SE / worst).")
+    st.title("Risk Assessment")
+    st.caption("Enter the 30 cell-nucleus measurements (mean / SE / worst). "
+               "The model classifies this existing sample — it does not "
+               "predict future cancer.")
 
-    bundle = load_bundle()
-    raw_df = _input_form(bundle)
+    if not _require_models():
+        return
+    raw_df = _input_form()
 
     c1, c2 = st.columns([1, 3])
     with c1:
@@ -188,9 +228,7 @@ def page_risk():
                                 width="stretch")
     with c2:
         sample_mode = st.checkbox(
-            "Or load a random test-set sample instead",
-            key="risk_use_sample",
-        )
+            "Or load a test-set sample instead", key="risk_use_sample")
 
     if sample_mode:
         idx = sample_picker("risk_sample")
@@ -198,14 +236,9 @@ def page_risk():
         st.caption(f"Loaded raw values of test sample #{idx}.")
 
     if predict_btn or sample_mode:
-        try:
-            Xp = raw_to_preprocessed(bundle, raw_df)
-        except Exception as e:
-            st.error(f"Input validation failed: {e}")
-            return
-
-        ensemble = load_ensemble()
-        assessment = ra.assess(ensemble, Xp)
+        prob, pred, thr = safe_predict("ensemble", raw_df)
+        assessment = ra.assess(prob, pred)
+        assessment["decision_threshold"] = thr
 
         color = {"low": config.COLORS["success"],
                  "medium": config.COLORS["accent"],
@@ -215,131 +248,153 @@ def page_risk():
             f"<span style='color:{color}'>{assessment['risk_label']}</span>",
             unsafe_allow_html=True,
         )
-        m1, m2, m3 = st.columns(3)
+        m1, m2, m3, m4 = st.columns(4)
         m1.metric("Predicted Class", assessment["predicted_label"])
-        m2.metric("P(Malignant)", f"{assessment['malignant_probability']:.3f}")
+        m2.metric("P(Malignant)", f"{prob:.3f}")
         m3.metric("Risk Category", assessment["risk_label"])
+        m4.metric("Decision Threshold", f"{thr:.3f}")
         st.caption(
-            f"Thresholds (configurable, not clinically validated): "
+            f"Risk bands (demo values, not clinically validated): "
             f"low < {config.RISK_THRESHOLDS['low_max']}, "
-            f"medium < {config.RISK_THRESHOLDS['medium_max']}, else high."
+            f"medium < {config.RISK_THRESHOLDS['medium_max']}, else high. "
+            "Consistency rule: malignant predictions are never 'Low' and "
+            "benign predictions are never 'High'."
         )
 
-        st.subheader("Top contributing features (SHAP)")
-        rf = joblib.load(config.RF_MODEL_PATH)
-        contrib = xa.shap_feature_contributions(rf, Xp, top_n=10)
-        fig, ax = plt.subplots(figsize=(8, 4))
-        colors = [config.COLORS["danger"] if v > 0 else config.COLORS["success"]
-                  for v in contrib["shap_value"]]
-        ax.barh(contrib["feature"][::-1], contrib["shap_value"][::-1],
-                color=colors[::-1])
-        ax.axvline(0, color="black", linewidth=0.8)
-        ax.set_xlabel("SHAP value (impact on P(malignant))")
-        ax.set_title("Feature contributions for this prediction")
-        st.pyplot(fig)
-        plt.close(fig)
+        st.subheader("Top contributing features (SHAP — Random Forest member)")
+        try:
+            contrib = xa.shap_feature_contributions(raw_df, top_n=10)
+            fig, ax = plt.subplots(figsize=(8, 4))
+            vals = contrib["shap_value"].values
+            ax.barh(contrib["feature"].values[::-1], vals[::-1],
+                    color=[config.COLORS["danger"] if v > 0
+                           else config.COLORS["success"] for v in vals[::-1]])
+            ax.axvline(0, color="black", linewidth=0.8)
+            ax.set_xlabel("SHAP value (impact on P(malignant))")
+            ax.set_title(xa.SHAP_SCOPE_LABEL)
+            st.pyplot(fig)
+            plt.close(fig)
+            st.dataframe(
+                contrib[["feature", "raw_value", "scaled_value",
+                         "shap_value"]].style.format(
+                    {"raw_value": "{:.3f}", "scaled_value": "{:.3f}",
+                     "shap_value": "{:+.4f}"}),
+                width="stretch")
+        except Exception as e:
+            st.warning(f"SHAP explanation unavailable: {e}")
+            contrib = None
 
         st.session_state["last_assessment"] = {
             "inputs": raw_df.iloc[0].to_dict(),
             "assessment": assessment,
-            "contrib": contrib.to_dict("records"),
+            "contrib": (contrib.to_dict("records")
+                        if contrib is not None else None),
         }
-
-
-@st.cache_data
-def get_raw_sample(idx: int) -> pd.DataFrame:
-    """Return the RAW (unscaled) feature vector for a test sample.
-
-    The stored split contains preprocessed rows; we invert the scaler and
-    selector is lossy, so instead we recompute raw test rows deterministically.
-    """
-    from src.data_preprocessing import load_or_fetch_dataset, encode_target, \
-        get_feature_columns, transform_preprocessor
-    df = load_or_fetch_dataset()
-    df = df.dropna().drop_duplicates().reset_index(drop=True)
-    df = encode_target(df)
-    feature_cols = get_feature_columns(df)
-    X = df[feature_cols]
-    y = df[config.TARGET_COLUMN]
-    from sklearn.model_selection import train_test_split
-    _, X_test_raw, _, _ = train_test_split(
-        X, y, test_size=config.TEST_SIZE,
-        random_state=config.RANDOM_STATE, stratify=y,
-    )
-    X_test_raw = X_test_raw.reset_index(drop=True)
-    return X_test_raw.iloc[[idx]]
 
 
 # ========================= PAGE: MODEL COMPARISON ===========================
 
 def page_comparison():
     st.title("Model Comparison")
-    rows = ev.metric_table()
-    if not rows:
-        st.warning("Metrics not found — run the training pipeline first.")
+    if not _require_models():
         return
-    df = pd.DataFrame(rows).set_index("model")
-    st.dataframe(df.style.format("{:.4f}"), width="stretch")
+    try:
+        df = ev.metric_table()
+    except FileNotFoundError as e:
+        st.error(str(e))
+        return
+    display = df.drop(columns=["key"], errors="ignore")
+    num_cols = display.select_dtypes(include=[np.number]).columns
+    st.dataframe(display.style.format({c: "{:.4f}" for c in num_cols}),
+                 width="stretch")
 
-    st.subheader("Performance chart")
+    info = ens.ensemble_info()
+    st.caption(
+        f"Ensemble: weighted soft voting over "
+        f"{', '.join(info['members'])} — weights "
+        f"{ {k: round(v, 3) for k, v in info['weights'].items()} } "
+        f"(source: {info['weight_source']}). Baselines (LR, SVM, MLP) are "
+        "shown for honest comparison."
+    )
+
+    st.subheader("Performance chart (test set)")
     st.image(ev.metrics_bar_figure(), width="stretch")
 
-    st.subheader("ROC curves")
+    st.subheader("ROC curves (test set)")
     st.image(ev.roc_curve_figure(), width="stretch")
-    st.caption(
-        "Soft-voting ensemble averages the predicted probabilities of Random "
-        "Forest, XGBoost and Gradient Boosting with equal weights "
-        "(configurable in config.py)."
-    )
+
+    st.subheader("Calibration — ensemble")
+    st.image(ev.calibration_figure("ensemble"), width="stretch")
 
 
 # ========================= PAGE: MODEL PERFORMANCE ==========================
 
 def page_performance():
     st.title("Model Performance — Detailed Evaluation")
-    data = ev.load_all_metrics()
+    if not _require_models():
+        return
+    try:
+        data = ev.load_all_metrics()
+    except FileNotFoundError as e:
+        st.error(str(e))
+        return
 
-    keys = list(data.get("models", {}).keys()) + (
-        ["ensemble"] if data.get("ensemble") else [])
+    keys = list(data["models"].keys())
     choice = st.selectbox("Select model", keys,
-                          format_func=lambda k: ev.MODEL_DISPLAY.get(k, k))
+                          format_func=lambda k: ens.MODEL_LABELS.get(k, k))
+    m = data["models"][choice]
+    t, cv = m["test"], m.get("cv", {})
 
-    if choice == "ensemble":
-        m = data["ensemble"]
-    else:
-        m = data["models"][choice]
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Accuracy", f"{t['accuracy']:.4f}")
+    c2.metric("Precision", f"{t['precision_malignant']:.4f}")
+    c3.metric("Recall", f"{t['recall_malignant']:.4f}")
+    c4.metric("F1-Score", f"{t['f1_malignant']:.4f}")
+    c5.metric("AUC", f"{t['auc']:.4f}")
+    c6.metric("Brier Score", f"{t['brier_score']:.4f}")
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Accuracy", f"{m['accuracy']:.4f}")
-    c2.metric("Precision", f"{m['precision_malignant']:.4f}")
-    c3.metric("Recall", f"{m['recall_malignant']:.4f}")
-    c4.metric("F1-Score", f"{m['f1_malignant']:.4f}")
-    c5.metric("AUC", f"{m['auc']:.4f}")
+    st.caption(
+        f"Decision threshold (tuned on OOF train predictions): "
+        f"**{t['threshold']:.3f}**"
+    )
 
-    st.subheader("Confusion Matrix")
+    st.subheader("Cross-validation summary (5-fold, train set)")
+    cv_rows = []
+    for mk in ("accuracy", "precision", "recall", "f1", "auc"):
+        s = cv.get(mk, {})
+        cv_rows.append({"metric": mk, "mean": s.get("mean", np.nan),
+                        "std": s.get("std", np.nan)})
+    st.dataframe(pd.DataFrame(cv_rows).style.format(
+        {"mean": "{:.4f}", "std": "{:.4f}"}), width="stretch")
+
+    st.subheader("Confusion Matrix (test set)")
     st.image(ev.confusion_matrix_figure(choice), width="stretch")
 
-    st.subheader("ROC Curve")
-    roc = m["roc_curve"]
+    st.subheader("ROC Curve (test set)")
+    roc = t["roc_curve"]
     fig, ax = plt.subplots(figsize=(6, 5))
-    ax.plot(roc["fpr"], roc["tpr"], label=f"{choice} (AUC={m['auc']:.3f})")
+    ax.plot(roc["fpr"], roc["tpr"],
+            label=f"{ens.MODEL_LABELS.get(choice, choice)} (AUC={t['auc']:.3f})")
     ax.plot([0, 1], [0, 1], "k--", alpha=0.4)
     ax.set_xlabel("False Positive Rate")
     ax.set_ylabel("True Positive Rate")
-    ax.set_title(f"ROC — {ev.MODEL_DISPLAY.get(choice, choice)}")
+    ax.set_title(f"ROC — {ens.MODEL_LABELS.get(choice, choice)}")
     ax.legend()
     st.pyplot(fig)
     plt.close(fig)
 
-    st.subheader("Classification report (malignant class focus)")
-    rep = m.get("classification_report", {})
-    rep_df = pd.DataFrame(rep).T
-    st.dataframe(rep_df.style.format("{:.3f}"), width="stretch")
+    st.subheader("Calibration curve (test set)")
+    st.image(ev.calibration_figure(choice), width="stretch")
+
+    if choice != "ensemble" and m.get("best_params"):
+        st.subheader("Selected hyperparameters")
+        st.json(m["best_params"])
 
     st.caption(
-        "Metrics are computed on a held-out stratified test set "
-        "(20% of 569 samples). Scaler and feature selector were fit on the "
-        "training fold only to prevent data leakage."
+        "Test metrics use the threshold tuned on out-of-fold training "
+        "predictions. CV metrics are mean±std over 5 stratified folds with "
+        "the preprocessing Pipeline inside each fold (no leakage). The test "
+        "set was evaluated once, after all model/threshold selection."
     )
 
 
@@ -347,11 +402,14 @@ def page_performance():
 
 def page_shap():
     st.title("SHAP Explainability")
-    st.write(
-        "SHAP (SHapley Additive exPlanations) attributes each prediction to "
-        "individual features. Explanations below are computed with TreeSHAP "
-        "on the Random Forest base learner (exact and fast for tree ensembles)."
+    st.warning(
+        "**Scope:** SHAP (TreeSHAP) explains the **Random Forest base "
+        "learner** inside the ensemble — exact and fast for tree ensembles. "
+        "It does not explain the full soft-voting ensemble; LIME (next page) "
+        "explains the ensemble itself."
     )
+    if not _require_models():
+        return
 
     tab1, tab2, tab3 = st.tabs(["Global Importance", "Single Prediction",
                                 "Feature Contributions"])
@@ -360,44 +418,41 @@ def page_shap():
         st.subheader("Global feature importance (beeswarm)")
         st.image(xa.shap_global_summary_png(), width="stretch")
         st.caption(
-            "Each dot is a sample; position = SHAP value, colour = feature "
-            "value (red = high, blue = low). Features are ranked by mean |SHAP|."
+            xa.SHAP_SCOPE_LABEL +
+            ". Each dot is a sample; position = SHAP value, colour = feature "
+            "value (red = high, blue = low)."
         )
 
     with tab2:
         st.subheader("Force plot for a single test sample")
         idx = sample_picker("shap_sample")
-        data = load_split()
-        X_test = data["test"][0]
-        row = X_test.iloc[[idx]]
-        rf = joblib.load(config.RF_MODEL_PATH)
-        png = xa.shap_force_png(rf, row)
+        row = get_raw_sample(idx)
+        png = xa.shap_force_png(row)
         st.image(png, width="stretch")
-        y_test = data["test"][1]
+        y_test = load_split()["test"][1]
         st.caption(f"Sample #{idx} — actual label: "
                    f"{'Malignant' if y_test.iloc[idx] == 0 else 'Benign'}")
 
     with tab3:
         st.subheader("Top SHAP contributors for a test sample")
         idx = sample_picker("shap_contrib_sample")
-        data = load_split()
-        row = data["test"][0].iloc[[idx]]
-        rf = joblib.load(config.RF_MODEL_PATH)
-        contrib = xa.shap_feature_contributions(rf, row, top_n=12)
+        row = get_raw_sample(idx)
+        contrib = xa.shap_feature_contributions(row, top_n=12)
         fig, ax = plt.subplots(figsize=(8, 5))
         vals = contrib["shap_value"].values
         ax.barh(contrib["feature"].values[::-1], vals[::-1],
-                color=[config.COLORS["danger"] if v > 0 else config.COLORS["success"]
-                       for v in vals[::-1]])
+                color=[config.COLORS["danger"] if v > 0
+                       else config.COLORS["success"] for v in vals[::-1]])
         ax.axvline(0, color="black", linewidth=0.8)
         ax.set_xlabel("SHAP value")
         ax.set_title("Feature contributions (positive → higher P(malignant))")
         st.pyplot(fig)
         plt.close(fig)
-        st.dataframe(contrib[["feature", "shap_value", "feature_value"]]
-                     .style.format({"shap_value": "{:+.4f}",
-                                    "feature_value": "{:.3f}"}),
-                     width="stretch")
+        st.dataframe(
+            contrib[["feature", "raw_value", "scaled_value", "shap_value"]]
+            .style.format({"raw_value": "{:.3f}", "scaled_value": "{:.3f}",
+                           "shap_value": "{:+.4f}"}),
+            width="stretch")
 
 
 # ========================= PAGE: LIME EXPLANATION ===========================
@@ -406,33 +461,46 @@ def page_lime():
     st.title("LIME Explainability")
     st.write(
         "LIME (Local Interpretable Model-agnostic Explanations) fits a simple "
-        "surrogate model around a single prediction to show which features "
-        "push the ensemble toward malignant vs benign."
+        "surrogate model around a single prediction of the **full "
+        "soft-voting ensemble** to show which raw measurements push it "
+        "toward malignant vs benign. Values shown are the original "
+        "(unscaled) measurements."
     )
+    if not _require_models():
+        return
 
     idx = sample_picker("lime_sample")
-    data = load_split()
-    X_test = data["test"][0]
-    row = X_test.iloc[[idx]]
+    row = get_raw_sample(idx)
 
     with st.spinner("Computing LIME explanation (sampling local neighbourhood)…"):
-        exp = xa.lime_explain_row(row, num_features=12, num_samples=5000)
+        try:
+            exp = xa.lime_explain_row(row, num_features=12, num_samples=5000)
+        except Exception as e:
+            st.error(f"LIME explanation failed: {e}")
+            return
 
-    y_test = data["test"][1]
+    y_test = load_split()["test"][1]
     actual = "Malignant" if y_test.iloc[idx] == 0 else "Benign"
     st.caption(f"Sample #{idx} — actual label: {actual}")
 
     contrib = xa.lime_feature_table(exp, class_id=0)
     if not contrib.empty:
         st.subheader("Feature contributions (Malignant class)")
+        raw_vals = row.iloc[0]
+        contrib["raw_value"] = [
+            float(raw_vals[f]) if f in raw_vals.index else np.nan
+            for f in contrib["feature"]
+        ]
         st.dataframe(
-            contrib.style.format({"weight": "{:+.4f}"}),
+            contrib.style.format({"weight": "{:+.4f}",
+                                  "raw_value": "{:.3f}"}),
             width="stretch",
         )
         fig, ax = plt.subplots(figsize=(8, 4))
         top = contrib.head(12)
         ax.barh(top["feature"].values[::-1], top["weight"].values[::-1],
-                color=[config.COLORS["danger"] if w > 0 else config.COLORS["success"]
+                color=[config.COLORS["danger"] if w > 0
+                       else config.COLORS["success"]
                        for w in top["weight"].values[::-1]])
         ax.axvline(0, color="black", linewidth=0.8)
         ax.set_xlabel("LIME weight")
@@ -463,19 +531,21 @@ def page_report():
     st.subheader("Assessment summary")
     st.json({
         "predicted_class": assessment["predicted_label"],
-        "malignant_probability": round(assessment["malignant_probability"], 4),
+        "malignant_probability":
+            round(assessment["malignant_probability"], 4),
         "risk_category": assessment["risk_label"],
+        "decision_threshold": assessment.get("decision_threshold"),
     })
 
     ref = st.text_input("Patient reference ID (anonymous)",
                         value="PT-0001", max_chars=40)
     explanation = (
-        f"The ensemble estimated P(malignant) = "
-        f"{assessment['malignant_probability']:.3f}, placing this case in the "
-        f"{assessment['risk_label']} category under the configurable "
-        f"thresholds (low<{config.RISK_THRESHOLDS['low_max']}, "
-        f"medium<{config.RISK_THRESHOLDS['medium_max']}). Top SHAP contributors "
-        "are listed in the report."
+        f"The soft-voting ensemble estimated P(malignant) = "
+        f"{assessment['malignant_probability']:.3f} (decision threshold "
+        f"{assessment.get('decision_threshold', 0.5):.3f}), classifying this "
+        f"sample as {assessment['predicted_label']} with "
+        f"{assessment['risk_label']} under the configurable demo thresholds. "
+        "Top SHAP contributors (Random Forest member) are listed."
     )
     pdf = rg.build_report(ref, inputs, assessment,
                           contributions=la.get("contrib"),
@@ -502,17 +572,20 @@ def page_report():
 def page_about():
     st.title("About the Project")
     st.markdown(
-        "**Title:** Explainable AI-Based Clinical Decision Support System for "
-        "Early Breast Cancer Risk Assessment Using Ensemble Machine Learning.\n\n"
-        "**Stack:** Python · scikit-learn · XGBoost · SHAP · LIME · "
-        "Streamlit · ReportLab · Joblib.\n\n"
-        "**Models:** Random Forest, XGBoost, Gradient Boosting → "
-        "soft-voting ensemble.\n\n"
+        f"**Title:** {config.APP_TITLE}\n\n"
+        "**Python:** 3.14 (see requirements.txt — all versions pinned)\n\n"
+        "**Stack:** scikit-learn · XGBoost · SHAP · LIME · Streamlit · "
+        "ReportLab · Joblib · pytest.\n\n"
+        "**Models:** Random Forest, XGBoost, Gradient Boosting (weighted "
+        "soft-voting ensemble) + Logistic Regression, SVM and MLP baselines.\n\n"
+        "**Validation:** stratified 5-fold CV (preprocessing inside each "
+        "fold), hyperparameter + threshold tuning on train folds only, "
+        "calibration curve + Brier score.\n\n"
         "### Safety notice\n" + config.DISCLAIMER + "\n\n"
         "### Reproduce\n```\n"
-        "python -m src.data_preprocessing\n"
-        "python -m src.train_models\n"
-        "python -m src.ensemble\n"
+        "pip install -r requirements.txt\n"
+        "python train.py\n"
+        "python -m pytest\n"
         "streamlit run app.py\n```"
     )
 

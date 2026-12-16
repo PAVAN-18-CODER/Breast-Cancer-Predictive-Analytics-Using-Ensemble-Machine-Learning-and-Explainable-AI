@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 import config
@@ -23,7 +24,6 @@ def load_or_fetch_dataset() -> pd.DataFrame:
     data = load_breast_cancer()
     df = pd.DataFrame(data.data, columns=data.feature_names)
     df[config.TARGET_COLUMN] = data.target
-    # Map numeric target to readable labels for storage; encode on load.
     df[config.TARGET_COLUMN] = df[config.TARGET_COLUMN].map(
         {0: "malignant", 1: "benign"}
     )
@@ -44,6 +44,7 @@ def clean_data(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         duplicates_removed=n_dup,
         rows_final=int(len(df)),
     )
+    # Keep original row index so train/test membership can be verified.
     return df.reset_index(drop=True), report
 
 
@@ -62,42 +63,26 @@ def get_feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c != config.TARGET_COLUMN]
 
 
-def fit_preprocessor(X: pd.DataFrame, y: pd.Series):
-    """Fit feature selection (SelectKBest) and scaling. Returns dict bundle."""
-    scaler = StandardScaler()
-    X_scaled = pd.DataFrame(
-        scaler.fit_transform(X), columns=X.columns, index=X.index
-    )
-
-    selector = None
-    selected_cols = list(X.columns)
-    if config.SELECT_K_BEST and config.SELECT_K_BEST < X.shape[1]:
-        selector = SelectKBest(f_classif, k=config.SELECT_K_BEST)
-        selector.fit(X_scaled, y)
-        mask = selector.get_support()
-        selected_cols = list(np.array(X.columns)[mask])
-        X_sel = X_scaled.loc[:, selected_cols]
-    else:
-        X_sel = X_scaled
-
-    bundle = {
-        "scaler": scaler,
-        "selector": selector,
-        "feature_columns": list(X.columns),
-        "selected_columns": selected_cols,
-    }
-    return bundle, X_sel
+def make_preprocessor() -> Pipeline:
+    """StandardScaler -> SelectKBest preprocessing pipeline (unfitted)."""
+    k = config.SELECT_K_BEST or 30
+    return Pipeline([
+        ("scaler", StandardScaler()),
+        ("select", SelectKBest(f_classif, k=k)),
+    ])
 
 
-def transform_preprocessor(bundle: dict, X: pd.DataFrame) -> pd.DataFrame:
-    """Apply a fitted preprocessor bundle to new raw data."""
-    Xs = pd.DataFrame(
-        bundle["scaler"].transform(X[bundle["feature_columns"]]),
-        columns=bundle["feature_columns"],
-    )
-    if bundle["selector"] is not None:
-        Xs = Xs[bundle["selected_columns"]]
-    return Xs
+def selected_feature_names(pre: Pipeline) -> list[str]:
+    """Names of features kept by a fitted preprocessor pipeline."""
+    support = pre.named_steps["select"].get_support()
+    return [c for c, keep in zip(pre.feature_names_in_, support) if keep]
+
+
+def transform_preprocessor(pre: Pipeline, X: pd.DataFrame) -> pd.DataFrame:
+    """Apply a fitted preprocessor pipeline; returns scaled+selected DataFrame."""
+    arr = pre.transform(X)
+    return pd.DataFrame(arr, columns=selected_feature_names(pre),
+                        index=X.index)
 
 
 def run_preprocessing() -> dict:
@@ -110,23 +95,34 @@ def run_preprocessing() -> dict:
     X = df[feature_cols]
     y = df[config.TARGET_COLUMN]
 
-    # Stratified split on RAW features first, then fit scaler/selector on the
-    # training fold only — prevents data leakage into the test fold.
-    X_train_raw, X_test_raw, y_train, y_test = train_test_split(
+    # Stratified split on RAW features. Original row indices are preserved so
+    # train/test disjointness can be verified (no leakage).
+    X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=config.TEST_SIZE,
         random_state=config.RANDOM_STATE, stratify=y,
     )
+    train_idx = X_train.index.to_numpy()
+    test_idx = X_test.index.to_numpy()
 
-    bundle, _ = fit_preprocessor(X_train_raw, y_train)
-    X_train = transform_preprocessor(bundle, X_train_raw)
-    X_test = transform_preprocessor(bundle, X_test_raw)
+    # Fit preprocessing on the TRAINING fold only.
+    pre = make_preprocessor()
+    pre.fit(X_train, y_train)
 
-    joblib.dump(bundle, config.PREPROCESSOR_PATH)
-    joblib.dump({"train": (X_train, y_train), "test": (X_test, y_test)},
-                config.TRAIN_TEST_SPLIT_PATH)
+    joblib.dump(pre, config.PREPROCESSOR_PATH)
+    joblib.dump(
+        {
+            "train": (X_train.reset_index(drop=True),
+                      y_train.reset_index(drop=True)),
+            "test": (X_test.reset_index(drop=True),
+                     y_test.reset_index(drop=True)),
+            "train_indices": train_idx,
+            "test_indices": test_idx,
+        },
+        config.SPLIT_PATH,
+    )
     config.FEATURE_NAMES_PATH.write_text(json.dumps({
         "all_features": feature_cols,
-        "selected_features": bundle["selected_columns"],
+        "selected_features": selected_feature_names(pre),
         "target": config.TARGET_COLUMN,
         "dataset": config.DATASET_NAME,
         "source": config.DATASET_SOURCE,
@@ -136,13 +132,13 @@ def run_preprocessing() -> dict:
     summary = {
         "cleaning": clean_report,
         "n_features_total": len(feature_cols),
-        "n_features_selected": len(bundle["selected_columns"]),
-        "selected_features": bundle["selected_columns"],
+        "n_features_selected": len(selected_feature_names(pre)),
+        "selected_features": selected_feature_names(pre),
         "class_distribution": y.value_counts().to_dict(),
         "train_size": int(len(X_train)),
         "test_size": int(len(X_test)),
-        "malignant_index": int(np.where(np.sort(y.unique()) == 0)[0][0])
-        if 0 in y.unique() else 0,
+        "train_indices_head": train_idx[:5].tolist(),
+        "test_indices_head": test_idx[:5].tolist(),
     }
     return summary
 

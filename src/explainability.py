@@ -1,45 +1,93 @@
-"""Explainable AI: SHAP (global + local) and LIME (local) explanations."""
+"""Explainable AI: SHAP (global + local) and LIME (local) explanations.
+
+Models are sklearn Pipelines operating on RAW features:
+    StandardScaler -> SelectKBest -> classifier
+
+SHAP note: TreeSHAP is computed on the Random Forest classifier *inside* its
+pipeline, using the preprocessed (scaled + selected) feature matrix. Every
+chart is labelled accordingly — SHAP explains the RF base learner, while LIME
+explains the full soft-voting ensemble on raw features.
+"""
 from __future__ import annotations
 
 import io
+import json
 import joblib
 
 import numpy as np
 import pandas as pd
 
 import config
+from src.data_preprocessing import (
+    selected_feature_names, transform_preprocessor,
+)
+from src.ensemble import MODEL_LABELS, ensemble_info, load_model
+from src.train_models import malignant_proba_index
 
-# Lazily-initialised explainers (expensive to build).
 _SHAP_EXPLAINER = None
 _LIME_EXPLAINER = None
-_LIME_BACKGROUND = None
+
+SHAP_SCOPE_LABEL = ("SHAP values — Random Forest base learner "
+                    "(exact TreeSHAP on scaled+selected features)")
 
 
-def load_ensemble():
-    return joblib.load(config.ENSEMBLE_MODEL_PATH)
+# ------------------------------- helpers ------------------------------------
+
+def load_preprocessor():
+    return joblib.load(config.PREPROCESSOR_PATH)
+
+
+def load_split():
+    return joblib.load(config.SPLIT_PATH)
+
+
+def preprocess_raw(X_raw: pd.DataFrame) -> pd.DataFrame:
+    """Raw features -> scaled+selected DataFrame (same transform the models use)."""
+    return transform_preprocessor(load_preprocessor(), X_raw)
+
+
+def feature_value_table(X_raw_row: pd.DataFrame) -> pd.DataFrame:
+    """Original measurement values beside the scaled values the model sees."""
+    pre = load_preprocessor()
+    scaled = preprocess_raw(X_raw_row)
+    rows = []
+    scaled_lookup = {c: float(scaled.iloc[0][c]) for c in scaled.columns}
+    for feat in X_raw_row.columns:
+        rows.append({
+            "feature": feat,
+            "raw_value": float(X_raw_row.iloc[0][feat]),
+            "scaled_value": scaled_lookup.get(feat, np.nan),
+        })
+    return pd.DataFrame(rows)
 
 
 # ------------------------------- SHAP ---------------------------------------
 
-def get_shap_explainer(model=None):
-    """TreeExplainer over the soft-voting ensemble's RandomForest member is
-    avoided; instead explain the full ensemble via its predict_proba using
-    KernelExplainer would be slow — so we explain the ensemble through the
-    RandomForest base learner for exact TreeSHAP, and document this choice."""
+def _rf_clf():
+    """The fitted RandomForest classifier inside its pipeline."""
+    pipe = load_model("rf")
+    return pipe.named_steps["clf"]
+
+
+def _is_malignant_first(clf) -> bool:
+    classes = list(clf.classes_)
+    return (classes.index(0) == 0) if 0 in classes else False
+
+
+def get_shap_explainer(clf=None):
+    """TreeExplainer on the RF classifier (exact, fast for tree ensembles)."""
     global _SHAP_EXPLAINER
     if _SHAP_EXPLAINER is None:
         import shap
-        model = model or joblib.load(config.RF_MODEL_PATH)
-        _SHAP_EXPLAINER = shap.TreeExplainer(model)
+        clf = clf or _rf_clf()
+        _SHAP_EXPLAINER = shap.TreeExplainer(clf)
     return _SHAP_EXPLAINER
 
 
-def shap_values_for(model, X: np.ndarray) -> np.ndarray:
-    """SHAP values for samples X (already preprocessed)."""
-    explainer = get_shap_explainer(model)
-    sv = explainer.shap_values(X)
-    # For binary sklearn RF, returns list [class0, class1] or 3-D array.
-    pos = 0 if _is_malignant_first(model) else 1
+def _sv_for(clf, X_sel: pd.DataFrame) -> np.ndarray:
+    """SHAP values for the malignant class of a binary RF."""
+    sv = get_shap_explainer(clf).shap_values(X_sel)
+    pos = 0 if _is_malignant_first(clf) else 1
     if isinstance(sv, list):
         return np.asarray(sv[pos])
     arr = np.asarray(sv)
@@ -48,35 +96,24 @@ def shap_values_for(model, X: np.ndarray) -> np.ndarray:
     return arr
 
 
-def _is_malignant_first(model) -> bool:
-    classes = list(model.classes_)
-    return classes.index(0) == 0 if 0 in classes else False
-
-
-def shap_global_summary_png(model=None, X_background=None,
-                            max_samples: int = 100) -> bytes:
-    """Beeswarm summary plot of global feature importance."""
+def shap_global_summary_png(max_samples: int = 100) -> bytes:
+    """Beeswarm summary plot of global feature importance (RF member)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import shap
 
-    model = model or joblib.load(config.RF_MODEL_PATH)
-    if X_background is None:
-        data = joblib.load(config.TRAIN_TEST_SPLIT_PATH)
-        X_background = data["train"][0].sample(
-            n=min(max_samples, len(data["train"][0])),
-            random_state=config.RANDOM_STATE,
-        )
-    explainer = get_shap_explainer(model)
-    sv = explainer.shap_values(X_background)
-    if isinstance(sv, list):
-        sv = sv[0] if _is_malignant_first(model) else sv[1]
-    elif np.asarray(sv).ndim == 3:
-        sv = np.asarray(sv)[:, :, 0 if _is_malignant_first(model) else 1]
+    clf = _rf_clf()
+    X_train_raw, _ = load_split()["train"]
+    X_bg = X_train_raw.sample(
+        n=min(max_samples, len(X_train_raw)),
+        random_state=config.RANDOM_STATE)
+    X_sel = preprocess_raw(X_bg)
+    sv = _sv_for(clf, X_sel)
 
     fig = plt.figure(figsize=(8, 6))
-    shap.summary_plot(sv, X_background, show=False, max_display=15)
+    shap.summary_plot(sv, X_sel, show=False, max_display=15)
+    fig.suptitle(SHAP_SCOPE_LABEL, fontsize=9, y=1.02)
     buf = io.BytesIO()
     fig.tight_layout()
     fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
@@ -85,30 +122,28 @@ def shap_global_summary_png(model=None, X_background=None,
     return buf.getvalue()
 
 
-def shap_force_png(model, X_row: pd.DataFrame) -> bytes:
-    """Force-plot style waterfall PNG for a single prediction (malignant)."""
+def shap_force_png(X_raw_row: pd.DataFrame) -> bytes:
+    """Force-plot style waterfall PNG for one RAW-feature sample (malignant)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import shap
 
-    model = model or joblib.load(config.RF_MODEL_PATH)
-    explainer = get_shap_explainer(model)
-    sv = explainer.shap_values(X_row)
+    clf = _rf_clf()
+    X_sel = preprocess_raw(X_raw_row)
+    explainer = get_shap_explainer(clf)
+    sv = _sv_for(clf, X_sel)
     expected = explainer.expected_value
     if isinstance(expected, (list, np.ndarray)):
-        idx = 0 if _is_malignant_first(model) else 1
-        expected = expected[idx]
-    if isinstance(sv, list):
-        sv = sv[0] if _is_malignant_first(model) else sv[1]
-    elif np.asarray(sv).ndim == 3:
-        sv = np.asarray(sv)[0, :, 0 if _is_malignant_first(model) else 1]
+        expected = expected[0 if _is_malignant_first(clf) else 1]
 
-    fig = plt.figure(figsize=(10, 3.2))
+    fig = plt.figure(figsize=(10, 3.4))
     shap.force_plot(
-        expected, np.asarray(sv).reshape(1, -1), X_row.iloc[[0]],
+        expected, np.asarray(sv).reshape(1, -1), X_sel.iloc[[0]],
         matplotlib=True, show=False,
+        feature_names=list(X_sel.columns),
     )
+    fig.suptitle(SHAP_SCOPE_LABEL, fontsize=8, y=1.05)
     buf = io.BytesIO()
     fig.tight_layout()
     fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
@@ -117,38 +152,43 @@ def shap_force_png(model, X_row: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
-def shap_feature_contributions(model, X_row: pd.DataFrame,
+def shap_feature_contributions(X_raw_row: pd.DataFrame,
                                top_n: int = 10) -> pd.DataFrame:
-    """Return per-feature SHAP contributions for one sample, sorted."""
-    sv = shap_values_for(model, X_row.values)
+    """Per-feature SHAP contributions for one RAW sample, sorted by |SHAP|.
+
+    Returns raw + scaled values alongside contributions.
+    """
+    clf = _rf_clf()
+    X_sel = preprocess_raw(X_raw_row)
+    sv = _sv_for(clf, X_sel)
     contrib = pd.DataFrame({
-        "feature": X_row.columns,
+        "feature": X_sel.columns,
         "shap_value": np.asarray(sv).reshape(-1),
-        "feature_value": X_row.iloc[0].values,
+        "scaled_value": X_sel.iloc[0].values,
     })
+    raw_vals = X_raw_row.iloc[0]
+    contrib["raw_value"] = [
+        float(raw_vals[f]) if f in raw_vals.index else np.nan
+        for f in contrib["feature"]
+    ]
     contrib["abs_shap"] = contrib["shap_value"].abs()
     return contrib.sort_values("abs_shap", ascending=False).head(top_n)
 
 
-# -------------------------------- LIME --------------------------------------
+# ------------------------------- LIME ---------------------------------------
 
 def get_lime_explainer():
-    """LimeTabularExplainer trained on scaled training data, explaining the
-    soft-voting ensemble's P(malignant)."""
-    global _LIME_EXPLAINER, _LIME_BACKGROUND
+    """LimeTabularExplainer on RAW training features explaining the ensemble."""
+    global _LIME_EXPLAINER
     if _LIME_EXPLAINER is None:
         from lime.lime_tabular import LimeTabularExplainer
-
-        data = joblib.load(config.TRAIN_TEST_SPLIT_PATH)
-        X_train, y_train = data["train"]
-        X_train = pd.DataFrame(X_train)
-        _LIME_BACKGROUND = X_train.sample(
-            n=min(2000, len(X_train)), random_state=config.RANDOM_STATE
-        )
-        feature_names = list(X_train.columns)
+        X_train_raw, _ = load_split()["train"]
+        bg = X_train_raw.sample(
+            n=min(2000, len(X_train_raw)),
+            random_state=config.RANDOM_STATE)
         _LIME_EXPLAINER = LimeTabularExplainer(
-            _LIME_BACKGROUND.values,
-            feature_names=feature_names,
+            bg.values,
+            feature_names=list(bg.columns),
             class_names=["Malignant", "Benign"],
             mode="classification",
             discretize_continuous=True,
@@ -157,20 +197,19 @@ def get_lime_explainer():
 
 
 def ensemble_predict_fn(x: np.ndarray) -> np.ndarray:
-    """Return full 2-class probability matrix from the soft-voting ensemble."""
-    return load_ensemble().predict_proba(x)
+    """Full 2-class probability matrix from the soft-voting ensemble."""
+    return load_model("ensemble").predict_proba(np.asarray(x))
 
 
-def lime_explain_row(X_row: pd.DataFrame, num_features: int = 10,
+def lime_explain_row(X_raw_row: pd.DataFrame, num_features: int = 10,
                      num_samples: int = 5000):
-    """Explain one preprocessed sample; returns the LIME explanation object."""
+    """Explain one RAW-feature sample; returns the LIME explanation object."""
     explainer = get_lime_explainer()
-    exp = explainer.explain_instance(
-        X_row.values[0], ensemble_predict_fn,
+    return explainer.explain_instance(
+        X_raw_row.values[0], ensemble_predict_fn,
         num_features=num_features, num_samples=num_samples,
         labels=(0,),  # explain the malignant class specifically
     )
-    return exp
 
 
 def lime_html(exp) -> str:
@@ -178,18 +217,12 @@ def lime_html(exp) -> str:
 
 
 def lime_feature_table(exp, class_id: int = 0) -> pd.DataFrame:
-    """Feature contributions for the malignant class.
-
-    LIME keys local_exp by class name when class_names were supplied, so we
-    try the integer id first, then fall back to the 'Malignant' label.
-    """
+    """Feature contributions for the malignant class, with names + weights."""
     local_exp = exp.local_exp
     key = class_id if class_id in local_exp else "Malignant"
     if key not in local_exp:
         key = list(local_exp.keys())[class_id]
     local = local_exp[key]
-    # local_exp values are lists of (feature_index, weight) tuples; map indices
-    # to human-readable feature names.
     names = get_lime_explainer().feature_names
     entries = getattr(local, "exp_list", local)
     rows = []

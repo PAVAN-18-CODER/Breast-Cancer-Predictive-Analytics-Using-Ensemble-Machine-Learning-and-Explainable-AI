@@ -1,0 +1,14 @@
+{
+  "members": [
+    "rf",
+    "xgb",
+    "gb"
+  ],
+  "weights": {
+    "rf": 0.33297716967844665,
+    "xgb": 0.33382710567306256,
+    "gb": 0.33319572464849073
+  },
+  "weight_source": "out-of-fold train AUC",
+  "threshold": 0.33999999999999997
+}

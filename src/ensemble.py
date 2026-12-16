@@ -1,86 +1,95 @@
-"""Soft-voting ensemble combining RF, XGBoost and Gradient Boosting."""
+"""Ensemble helpers: loading, weighted probabilities, model comparison."""
 from __future__ import annotations
 
 import json
 import joblib
 import numpy as np
-from sklearn.ensemble import VotingClassifier
-from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 
 import config
-import src.train_models as tm
+from src.train_models import malignant_proba, malignant_proba_index
+
+MODEL_PATH_ATTR = {
+    "rf": "RF_MODEL_PATH",
+    "xgb": "XGB_MODEL_PATH",
+    "gb": "GB_MODEL_PATH",
+    "lr": "LR_MODEL_PATH",
+    "svc": "SVC_MODEL_PATH",
+    "mlp": "MLP_MODEL_PATH",
+}
+
+MODEL_LABELS = {k: config.MODEL_PARAMS[k]["name"] for k in MODEL_PATH_ATTR}
+MODEL_LABELS["ensemble"] = "Soft-Voting Ensemble"
 
 
-def build_ensemble(weights: dict | None = None) -> VotingClassifier:
-    """Construct a soft-voting ensemble from the three saved base models."""
-    weights = weights or config.ENSEMBLE_WEIGHTS
-    estimators = [
-        ("rf", tm.load_model("rf")),
-        ("xgb", tm.load_model("xgb")),
-        ("gb", tm.load_model("gb")),
-    ]
-    w = [float(weights.get(name, 1.0)) for name, _ in estimators]
-    return VotingClassifier(
-        estimators=estimators, voting="soft", weights=w, n_jobs=-1
-    )
+def load_model(key: str):
+    """Load a trained pipeline/ensemble. Raises FileNotFoundError with a
+    helpful message if the artefact is missing."""
+    path = config.ENSEMBLE_MODEL_PATH if key == "ensemble" \
+        else getattr(config, MODEL_PATH_ATTR[key])
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Model artefact not found: {path}. "
+            "Run `python train.py` (or `python -m src.data_preprocessing && "
+            "python -m src.train_models`) first."
+        )
+    return joblib.load(path)
 
 
-def train_and_save_ensemble(X_train, y_train, X_test, y_test,
-                            weights: dict | None = None) -> dict:
-    """Fit ensemble on training data, evaluate, persist model + metrics."""
-    if config.USE_PERFORMANCE_WEIGHTS and weights is None:
-        # Weight each model by its test AUC as a documented heuristic.
-        base_metrics = json.loads(config.METRICS_PATH.read_text())["models"]
-        weights = {k: max(v["auc"], 1e-3) for k, v in base_metrics.items()}
-    ensemble = build_ensemble(weights)
-    ensemble.fit(X_train, y_train)
-    joblib.dump(ensemble, config.ENSEMBLE_MODEL_PATH)
-
-    metrics = tm.evaluate_model(ensemble, X_test, y_test)
-    metrics["weights"] = weights or config.ENSEMBLE_WEIGHTS
-    metrics["voting"] = "soft"
-
-    # Persist ensemble metrics alongside base-model metrics.
-    all_metrics = json.loads(config.METRICS_PATH.read_text())
-    all_metrics["ensemble"] = metrics
-    config.METRICS_PATH.write_text(json.dumps(all_metrics, indent=2))
-    return metrics
+def ensemble_info() -> dict:
+    if config.ENSEMBLE_INFO_PATH.exists():
+        return json.loads(config.ENSEMBLE_INFO_PATH.read_text())
+    return {"members": config.ENSEMBLE_MEMBERS,
+            "weights": {m: 1 / len(config.ENSEMBLE_MEMBERS)
+                        for m in config.ENSEMBLE_MEMBERS},
+            "weight_source": "uniform (fallback)",
+            "threshold": 0.5}
 
 
-def predict_ensemble(ensemble, X):
-    """Return (predicted_labels, malignant_probabilities)."""
-    proba = ensemble.predict_proba(X)
-    pos = tm.malignant_index(ensemble)
-    return ensemble.predict(X), proba[:, pos]
+def ensemble_threshold() -> float:
+    return float(ensemble_info().get("threshold", 0.5))
+
+
+def model_threshold(key: str) -> float:
+    """Decision threshold tuned on OOF training predictions."""
+    path = config.THRESHOLDS_PATH
+    if path.exists():
+        data = json.loads(path.read_text())
+        if key in data:
+            return float(data[key]["oof_threshold"])
+    return 0.5
+
+
+def predict_malignant_probability(model_key: str, X) -> np.ndarray:
+    """P(malignant) for raw-feature input X (DataFrame or ndarray)."""
+    model = load_model(model_key)
+    return malignant_proba(model, X)
+
+
+def predict_class(model_key: str, X) -> np.ndarray:
+    """Predicted labels using each model's tuned decision threshold."""
+    prob = predict_malignant_probability(model_key, X)
+    thr = ensemble_threshold() if model_key == "ensemble" \
+        else model_threshold(model_key)
+    # malignant (prob >= thr) -> label 0 ; benign -> label 1
+    return np.where(prob >= thr, 0, 1)
 
 
 def compare_models() -> dict:
-    """Aggregate metrics for individual models + ensemble for the UI."""
-    base = json.loads(config.METRICS_PATH.read_text())["models"]
+    """Aggregate test metrics for every model + ensemble for the UI."""
+    data = json.loads(config.METRICS_PATH.read_text())
     out = {}
-    for name, m in base.items():
-        out[name] = {
-            "accuracy": m["accuracy"], "precision": m["precision_malignant"],
-            "recall": m["recall_malignant"], "f1": m["f1_malignant"],
-            "auc": m["auc"],
+    for key, m in data.get("models", {}).items():
+        t = m["test"]
+        cv = m.get("cv", {})
+        out[key] = {
+            "label": m.get("name", key),
+            "accuracy": t["accuracy"],
+            "precision": t["precision_malignant"],
+            "recall": t["recall_malignant"],
+            "f1": t["f1_malignant"],
+            "auc": t["auc"],
+            "brier": t["brier_score"],
+            "cv_accuracy_mean": cv.get("accuracy", {}).get("mean"),
+            "cv_accuracy_std": cv.get("accuracy", {}).get("std"),
         }
-    if config.ENSEMBLE_MODEL_PATH.exists():
-        # ensemble metrics appended during training; stored in metrics.json too
-        ens = json.loads(config.METRICS_PATH.read_text()).get("ensemble")
-        if ens:
-            out["ensemble"] = {
-                "accuracy": ens["accuracy"],
-                "precision": ens["precision_malignant"],
-                "recall": ens["recall_malignant"],
-                "f1": ens["f1_malignant"],
-                "auc": ens["auc"],
-            }
     return out
-
-
-if __name__ == "__main__":
-    data = joblib.load(config.TRAIN_TEST_SPLIT_PATH)
-    X_train, y_train = data["train"]
-    X_test, y_test = data["test"]
-    metrics = train_and_save_ensemble(X_train, y_train, X_test, y_test)
-    print(f"ensemble acc={metrics['accuracy']:.4f} auc={metrics['auc']:.4f}")
