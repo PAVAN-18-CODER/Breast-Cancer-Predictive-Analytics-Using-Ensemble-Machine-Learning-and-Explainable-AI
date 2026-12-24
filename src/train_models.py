@@ -202,7 +202,11 @@ def evaluate_probabilities(y_true, prob: np.ndarray,
         "f1_malignant": float(f1_score(y_bin, pred_bin, zero_division=0)),
         "auc": float(roc_auc_score(y_bin, prob)),
         "brier_score": float(brier_score_loss(y_bin, prob)),
-        "confusion_matrix": confusion_matrix(y_bin, pred_bin).tolist(),
+        # y_bin/pred_bin use 1=malignant, 0=benign. labels=[1, 0] forces
+        # malignant-first row/column order so stored matrices match the
+        # "Malignant, Benign" axis labels used by confusion_matrix_figure.
+        "confusion_matrix": confusion_matrix(
+            y_bin, pred_bin, labels=[1, 0]).tolist(),
         "roc_curve": {"fpr": fpr.tolist(), "tpr": tpr.tolist()},
         "predicted_labels": pred_labels.tolist(),
     }

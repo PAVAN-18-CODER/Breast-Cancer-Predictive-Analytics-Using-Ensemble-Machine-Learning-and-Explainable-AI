@@ -48,6 +48,8 @@ def metric_table() -> pd.DataFrame:
 
 def confusion_matrix_figure(model_key: str) -> bytes:
     data = load_all_metrics()
+    # Stored confusion_matrix is malignant-first (rows/cols: Malignant, Benign)
+    # — see evaluate_probabilities(labels=[1, 0]).
     cm = np.array(data["models"][model_key]["test"]["confusion_matrix"])
     fig, ax = plt.subplots(figsize=(4.5, 4))
     sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", ax=ax,
