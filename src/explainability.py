@@ -96,7 +96,7 @@ def _sv_for(clf, X_sel: pd.DataFrame) -> np.ndarray:
     return arr
 
 
-def shap_global_summary_png(max_samples: int = 100) -> bytes:
+def shap_global_summary_png(max_samples: int = 150) -> bytes:
     """Beeswarm summary plot of global feature importance (RF member)."""
     import matplotlib
     matplotlib.use("Agg")
