@@ -97,6 +97,16 @@ class TestModels:
             assert "mean" in v["cv"]["accuracy"]
             assert "std" in v["cv"]["accuracy"]
 
+    def test_ensemble_confusion_matrix_malignant_first(self):
+        """Stored CM must be malignant-first: row 0 = actual malignant,
+        col 0 = predicted malignant -> [[TP, FN], [FP, TN]]."""
+        m = json.loads(config.METRICS_PATH.read_text())
+        cm = m["models"]["ensemble"]["test"]["confusion_matrix"]
+        assert cm == [[39, 3], [3, 69]]
+        # sanity: row/col sums match class counts (42 malignant, 72 benign)
+        assert sum(cm[0]) == 42 and sum(cm[1]) == 72
+        assert cm[0][0] + cm[1][0] == 42 and cm[0][1] + cm[1][1] == 72
+
     def test_ensemble_weights_from_train_oof(self):
         info = json.loads(config.ENSEMBLE_INFO_PATH.read_text())
         assert info["weight_source"] == "out-of-fold train AUC"
